@@ -1,0 +1,205 @@
+# .github/workflows/deploy-devnet.yml
+# Deploy to Solana devnet on push to `develop` branch
+
+name: Deploy - Devnet
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+    inputs:
+      skip_program_deploy:
+        description: 'Skip program deployment (only deploy infra)'
+        required: false
+        default: 'false'
+
+env:
+  SOLANA_CLUSTER: devnet
+  SOLANA_VERSION: "1.18.8"
+  ANCHOR_VERSION: "0.30.1"
+  NODE_VERSION: "20"
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository_owner }}/simpredict
+
+jobs:
+  # -----------------------------------------------------------------------
+  # Deploy Anchor Program to Devnet
+  # -----------------------------------------------------------------------
+  deploy-program:
+    name: Deploy Program to Devnet
+    runs-on: ubuntu-latest
+    if: github.event.inputs.skip_program_deploy != 'true'
+    environment: devnet
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Solana CLI
+        run: |
+          sh -c "$(curl -sSfL https://release.solana.com/v${{ env.SOLANA_VERSION }}/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
+
+      - name: Install Anchor CLI
+        run: npm install -g @coral-xyz/anchor-cli@${{ env.ANCHOR_VERSION }}
+
+      - name: Cache Rust
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Setup deployer wallet
+        run: |
+          echo "${{ secrets.DEVNET_DEPLOYER_KEYPAIR }}" > /tmp/deployer.json
+          solana config set --url devnet --keypair /tmp/deployer.json
+
+      - name: Check SOL balance
+        run: |
+          BALANCE=$(solana balance --lamports | awk '{print $1}')
+          echo "Deployer balance: $BALANCE lamports"
+          if [ "$BALANCE" -lt "1000000000" ]; then
+            echo "Requesting airdrop..."
+            solana airdrop 2 || true
+          fi
+
+      - name: Build program
+        run: anchor build
+
+      - name: Deploy program
+        run: |
+          anchor deploy \
+            --provider.cluster devnet \
+            --provider.wallet /tmp/deployer.json
+
+      - name: Get program ID
+        run: |
+          PROGRAM_ID=$(anchor keys list | grep simpredict | awk '{print $2}')
+          echo "PROGRAM_ID=$PROGRAM_ID" >> $GITHUB_ENV
+          echo "Deployed program: $PROGRAM_ID"
+
+      - name: Upload IDL to chain
+        run: |
+          anchor idl init \
+            --filepath target/idl/simpredict.json \
+            --provider.cluster devnet \
+            ${{ env.PROGRAM_ID }} || \
+          anchor idl upgrade \
+            --filepath target/idl/simpredict.json \
+            --provider.cluster devnet \
+            ${{ env.PROGRAM_ID }}
+
+      - name: Cleanup keypair
+        if: always()
+        run: rm -f /tmp/deployer.json
+
+  # -----------------------------------------------------------------------
+  # Build & Push Docker Images
+  # -----------------------------------------------------------------------
+  build-images:
+    name: Build & Push Docker Images
+    runs-on: ubuntu-latest
+    needs: []
+    outputs:
+      indexer-tag: ${{ steps.meta-indexer.outputs.tags }}
+      app-tag: ${{ steps.meta-app.outputs.tags }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract metadata (indexer)
+        id: meta-indexer
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-indexer
+          tags: |
+            type=sha,prefix=devnet-
+            type=ref,event=branch
+
+      - name: Build and push indexer
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile.indexer
+          push: true
+          tags: ${{ steps.meta-indexer.outputs.tags }}
+          labels: ${{ steps.meta-indexer.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Extract metadata (app)
+        id: meta-app
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-app
+          tags: |
+            type=sha,prefix=devnet-
+            type=ref,event=branch
+
+      - name: Build and push app
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile.app
+          push: true
+          tags: ${{ steps.meta-app.outputs.tags }}
+          labels: ${{ steps.meta-app.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            NEXT_PUBLIC_SOLANA_NETWORK=devnet
+            NEXT_PUBLIC_PROGRAM_ID=${{ vars.DEVNET_PROGRAM_ID }}
+
+  # -----------------------------------------------------------------------
+  # Deploy to Kubernetes (devnet environment)
+  # -----------------------------------------------------------------------
+  deploy-k8s:
+    name: Deploy to K8s (devnet)
+    runs-on: ubuntu-latest
+    needs: [build-images]
+    environment: devnet
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.DEVNET_KUBECONFIG }}" | base64 -d > /tmp/kubeconfig
+          echo "KUBECONFIG=/tmp/kubeconfig" >> $GITHUB_ENV
+
+      - name: Deploy to Kubernetes
+        run: |
+          # Update image tags
+          kubectl set image deployment/simpredict-indexer \
+            indexer=${{ needs.build-images.outputs.indexer-tag }} \
+            -n simpredict
+
+          kubectl set image deployment/simpredict-app \
+            app=${{ needs.build-images.outputs.app-tag }} \
+            -n simpredict
+
+          # Wait for rollout
+          kubectl rollout status deployment/simpredict-indexer -n simpredict --timeout=5m
+          kubectl rollout status deployment/simpredict-app -n simpredict --timeout=5m
+
+      - name: Run smoke tests
+        run: |
+          INDEXER_URL="https://api-devnet.simpredict.io"
+          curl -f "$INDEXER_URL/health" || exit 1
+          echo "Smoke test passed"
+
+      - name: Cleanup
+        if: always()
+        run: rm -f /tmp/kubeconfig

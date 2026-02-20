@@ -1,0 +1,45 @@
+{
+  "name": "simpredict-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SimPredict - Solana Binary Prediction Marketplace",
+  "workspaces": [
+    "app",
+    "indexer",
+    "sdk",
+    "scripts"
+  ],
+  "scripts": {
+    "build": "yarn workspaces run build",
+    "test": "yarn workspaces run test",
+    "anchor:build": "anchor build",
+    "anchor:test": "anchor test",
+    "anchor:deploy:devnet": "anchor deploy --provider.cluster devnet",
+    "anchor:deploy:mainnet": "anchor deploy --provider.cluster mainnet-beta",
+    "app:dev": "yarn workspace simpredict-app dev",
+    "app:build": "yarn workspace simpredict-app build",
+    "indexer:dev": "yarn workspace simpredict-indexer dev",
+    "indexer:build": "yarn workspace simpredict-indexer build",
+    "sdk:build": "yarn workspace simpredict-sdk build",
+    "db:migrate": "node scripts/migrate.js",
+    "docker:up": "docker-compose -f docker/docker-compose.yml up -d",
+    "docker:down": "docker-compose -f docker/docker-compose.yml down",
+    "lint": "yarn workspaces run lint",
+    "format": "prettier --write '**/*.{ts,tsx,js,json,md}'",
+    "clean": "yarn workspaces run clean && find . -name 'node_modules' -type d -prune -exec rm -rf '{}' +"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "prettier": "^3.2.4",
+    "typescript": "^5.3.3"
+  },
+  "engines": {
+    "node": ">=18.0.0",
+    "yarn": ">=1.22.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/your-org/simpredict.git"
+  },
+  "license": "MIT"
+}

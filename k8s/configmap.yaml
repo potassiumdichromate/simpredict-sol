@@ -1,0 +1,24 @@
+# k8s/configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: simpredict-config
+  namespace: simpredict
+data:
+  SOLANA_NETWORK: "mainnet-beta"
+  PROGRAM_ID: "SiMPrEdXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+  SOLANA_RPC_URL: "https://your-private-rpc.example.com"
+  SOLANA_WS_URL: "wss://your-private-rpc.example.com"
+  SOLANA_COMMITMENT: "confirmed"
+  KAFKA_BROKERS: "kafka-service:9092"
+  KAFKA_CLIENT_ID: "simpredict-indexer"
+  KAFKA_GROUP_ID: "simpredict-indexer-group"
+  PORT: "3001"
+  LOG_LEVEL: "info"
+  NODE_ENV: "production"
+  NEXT_PUBLIC_SOLANA_NETWORK: "mainnet-beta"
+  NEXT_PUBLIC_INDEXER_URL: "https://api.simpredict.io"
+  BLOCKED_COUNTRIES: "US,GB"
+  BATCH_SIZE: "100"
+  POLL_INTERVAL_MS: "1000"
+  MAX_RECONNECT_ATTEMPTS: "10"

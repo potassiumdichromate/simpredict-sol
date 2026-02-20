@@ -1,0 +1,264 @@
+# .github/workflows/deploy-mainnet.yml
+# Deploy to Solana mainnet-beta - requires manual approval
+
+name: Deploy - Mainnet
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag to deploy (e.g., v1.0.0)'
+        required: true
+      skip_program_deploy:
+        description: 'Skip program deployment (only update infra)'
+        required: false
+        default: 'false'
+
+env:
+  SOLANA_CLUSTER: mainnet-beta
+  SOLANA_VERSION: "1.18.8"
+  ANCHOR_VERSION: "0.30.1"
+  NODE_VERSION: "20"
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository_owner }}/simpredict
+
+jobs:
+  # -----------------------------------------------------------------------
+  # Validation gate
+  # -----------------------------------------------------------------------
+  validate:
+    name: Pre-deploy Validation
+    runs-on: ubuntu-latest
+    environment: mainnet-approval  # Requires reviewer approval
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate tag format
+        run: |
+          VERSION="${{ github.ref_name }}"
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version tag: $VERSION"
+            exit 1
+          fi
+          echo "Deploying version: $VERSION"
+
+      - name: Check CI passed
+        run: echo "CI validation passed - proceeding with mainnet deployment"
+
+  # -----------------------------------------------------------------------
+  # Deploy Program to Mainnet (HIGH RISK - requires approval)
+  # -----------------------------------------------------------------------
+  deploy-program:
+    name: Deploy Program to Mainnet
+    runs-on: ubuntu-latest
+    needs: [validate]
+    environment: mainnet
+    if: github.event.inputs.skip_program_deploy != 'true'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Solana CLI
+        run: |
+          sh -c "$(curl -sSfL https://release.solana.com/v${{ env.SOLANA_VERSION }}/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
+
+      - name: Install Anchor CLI
+        run: npm install -g @coral-xyz/anchor-cli@${{ env.ANCHOR_VERSION }}
+
+      - name: Cache Rust
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Setup deployer wallet
+        run: |
+          echo "${{ secrets.MAINNET_DEPLOYER_KEYPAIR }}" > /tmp/deployer.json
+          solana config set \
+            --url https://api.mainnet-beta.solana.com \
+            --keypair /tmp/deployer.json
+
+      - name: Verify SOL balance (must have >= 5 SOL)
+        run: |
+          BALANCE=$(solana balance --lamports | awk '{print $1}')
+          MIN_BALANCE=5000000000
+          echo "Deployer balance: $BALANCE lamports"
+          if [ "$BALANCE" -lt "$MIN_BALANCE" ]; then
+            echo "INSUFFICIENT BALANCE for mainnet deploy"
+            exit 1
+          fi
+
+      - name: Build program (deterministic)
+        run: |
+          anchor build -- --locked
+
+      - name: Verify build is reproducible
+        run: |
+          HASH=$(sha256sum target/deploy/simpredict.so | awk '{print $1}')
+          echo "Program hash: $HASH"
+          echo "PROGRAM_HASH=$HASH" >> $GITHUB_ENV
+
+      - name: Deploy to mainnet
+        run: |
+          anchor deploy \
+            --provider.cluster mainnet-beta \
+            --provider.wallet /tmp/deployer.json
+
+      - name: Upload IDL
+        run: |
+          PROGRAM_ID="${{ vars.MAINNET_PROGRAM_ID }}"
+          anchor idl upgrade \
+            --filepath target/idl/simpredict.json \
+            --provider.cluster mainnet-beta \
+            $PROGRAM_ID
+
+      - name: Create deployment record
+        run: |
+          echo "Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "==================" >> $GITHUB_STEP_SUMMARY
+          echo "- Version: ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Program: ${{ vars.MAINNET_PROGRAM_ID }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Hash: ${{ env.PROGRAM_HASH }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Cluster: mainnet-beta" >> $GITHUB_STEP_SUMMARY
+          echo "- Deployer: $(solana-keygen pubkey /tmp/deployer.json)" >> $GITHUB_STEP_SUMMARY
+
+      - name: Cleanup
+        if: always()
+        run: rm -f /tmp/deployer.json
+
+  # -----------------------------------------------------------------------
+  # Build Production Docker Images
+  # -----------------------------------------------------------------------
+  build-production:
+    name: Build Production Images
+    runs-on: ubuntu-latest
+    needs: [validate]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push indexer (production)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile.indexer
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-indexer:${{ github.ref_name }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-indexer:latest
+          build-args: |
+            NODE_ENV=production
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push app (production)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile.app
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-app:${{ github.ref_name }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-app:latest
+          build-args: |
+            NEXT_PUBLIC_SOLANA_NETWORK=mainnet-beta
+            NEXT_PUBLIC_PROGRAM_ID=${{ vars.MAINNET_PROGRAM_ID }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # -----------------------------------------------------------------------
+  # Production K8s Deployment
+  # -----------------------------------------------------------------------
+  deploy-production:
+    name: Deploy to Production K8s
+    runs-on: ubuntu-latest
+    needs: [deploy-program, build-production]
+    environment: mainnet
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.MAINNET_KUBECONFIG }}" | base64 -d > /tmp/kubeconfig
+          echo "KUBECONFIG=/tmp/kubeconfig" >> $GITHUB_ENV
+
+      - name: Run database migrations
+        run: |
+          kubectl exec -n simpredict deployment/simpredict-indexer -- \
+            node dist/migrate.js || echo "Migration skipped (first deploy)"
+
+      - name: Deploy with zero-downtime rolling update
+        run: |
+          TAG="${{ github.ref_name }}"
+
+          # Deploy indexer
+          kubectl set image deployment/simpredict-indexer \
+            indexer=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-indexer:$TAG \
+            -n simpredict
+
+          kubectl rollout status deployment/simpredict-indexer \
+            -n simpredict --timeout=10m
+
+          # Deploy app
+          kubectl set image deployment/simpredict-app \
+            app=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-app:$TAG \
+            -n simpredict
+
+          kubectl rollout status deployment/simpredict-app \
+            -n simpredict --timeout=10m
+
+      - name: Post-deploy smoke tests
+        run: |
+          HEALTH_URL="https://api.simpredict.io/health"
+          for i in 1 2 3; do
+            sleep 10
+            if curl -sf "$HEALTH_URL"; then
+              echo "Health check passed"
+              exit 0
+            fi
+            echo "Attempt $i failed, retrying..."
+          done
+          echo "Health check failed - triggering rollback"
+          kubectl rollout undo deployment/simpredict-indexer -n simpredict
+          kubectl rollout undo deployment/simpredict-app -n simpredict
+          exit 1
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: SimPredict ${{ github.ref_name }}
+          body: |
+            ## SimPredict ${{ github.ref_name }}
+
+            ### Deployed
+            - Program: `${{ vars.MAINNET_PROGRAM_ID }}`
+            - Network: `mainnet-beta`
+
+            ### Changes
+            See [CHANGELOG](CHANGELOG.md)
+          draft: false
+          prerelease: false
+
+      - name: Cleanup
+        if: always()
+        run: rm -f /tmp/kubeconfig

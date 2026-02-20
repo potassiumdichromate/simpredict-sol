@@ -1,0 +1,160 @@
+# docker/docker-compose.yml
+# Development environment
+
+version: '3.9'
+
+services:
+  # -----------------------------------------------------------------------
+  # PostgreSQL + TimescaleDB
+  # -----------------------------------------------------------------------
+  postgres:
+    image: timescale/timescaledb:latest-pg16
+    container_name: simpredict-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: simpredict
+      POSTGRES_USER: simpredict
+      POSTGRES_PASSWORD: password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ../db/migrations:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U simpredict -d simpredict"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - simpredict-net
+
+  # -----------------------------------------------------------------------
+  # Zookeeper (Kafka dependency)
+  # -----------------------------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: simpredict-zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+    networks:
+      - simpredict-net
+
+  # -----------------------------------------------------------------------
+  # Kafka
+  # -----------------------------------------------------------------------
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: simpredict-kafka
+    restart: unless-stopped
+    depends_on:
+      zookeeper:
+        condition: service_started
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+      KAFKA_LOG_RETENTION_HOURS: 168
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    ports:
+      - "29092:29092"
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    networks:
+      - simpredict-net
+
+  # -----------------------------------------------------------------------
+  # SimPredict Indexer
+  # -----------------------------------------------------------------------
+  indexer:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.indexer
+    container_name: simpredict-indexer
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://simpredict:password@postgres:5432/simpredict
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_CLIENT_ID: simpredict-indexer
+      SOLANA_RPC_URL: https://api.devnet.solana.com
+      SOLANA_WS_URL: wss://api.devnet.solana.com
+      PROGRAM_ID: SiMPrEdXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+      PORT: 3001
+      LOG_LEVEL: debug
+    ports:
+      - "3001:3001"
+    networks:
+      - simpredict-net
+
+  # -----------------------------------------------------------------------
+  # SimPredict App (optional - usually run with `next dev` locally)
+  # -----------------------------------------------------------------------
+  app:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.app
+    container_name: simpredict-app
+    restart: unless-stopped
+    depends_on:
+      indexer:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      NEXT_PUBLIC_SOLANA_NETWORK: devnet
+      NEXT_PUBLIC_PROGRAM_ID: SiMPrEdXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+      NEXT_PUBLIC_INDEXER_URL: http://indexer:3001
+    ports:
+      - "3000:3000"
+    networks:
+      - simpredict-net
+    profiles:
+      - full
+
+  # -----------------------------------------------------------------------
+  # Kafka UI (dev tool)
+  # -----------------------------------------------------------------------
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: simpredict-kafka-ui
+    restart: unless-stopped
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports:
+      - "8080:8080"
+    networks:
+      - simpredict-net
+    profiles:
+      - dev-tools
+
+volumes:
+  postgres_data:
+  zookeeper_data:
+  kafka_data:
+
+networks:
+  simpredict-net:
+    driver: bridge
